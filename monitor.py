@@ -138,24 +138,115 @@ async def send_agentmail(cfg: dict, subject: str, body: str):
     print("⚠️  AgentMail 'to' address not configured; skipping email.")
     return
   
+  # Extract inbox name from from_ address (e.g., "akarik3873" from "akarik3873@agentmail.to")
+  inbox_name = from_.split("@")[0] if "@" in from_ else from_
+  
+  # Clean up URL - replace any template placeholders
+  url = url.replace(":akarik3873@agentmail.to", inbox_name)
+  url = url.replace(":from", inbox_name)
+  url = url.replace(f":{inbox_name}@agentmail.to", inbox_name)
+  
+  # Build list of URLs to try - AgentMail typically uses /inboxes/{name}/messages
+  all_urls = [
+    url,  # Try cleaned original first
+    f"https://api.agentmail.to/v0/inboxes/{inbox_name}/messages",
+    f"https://api.agentmail.to/v1/inboxes/{inbox_name}/messages",
+    f"https://api.agentmail.to/inboxes/{inbox_name}/messages",
+  ]
+  
+  # Remove duplicates while preserving order
+  url_variations = []
+  seen = set()
+  for u in all_urls:
+    if u not in seen:
+      url_variations.append(u)
+      seen.add(u)
+  
+  print(f"📧 Attempting to send email to {to}...")
+  print(f"   From: {from_}")
+  
   async with httpx.AsyncClient(timeout=20) as client:
-    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
-    payload = {"from": from_, "to": [to], "subject": subject, "text": body}
-    try:
-      r = await client.post(url, headers=headers, json=payload)
-      if r.status_code >= 300:
-        error_msg = f"AgentMail send failed: HTTP {r.status_code}"
+    headers = {
+      "Authorization": f"Bearer {key}",
+      "Content-Type": "application/json"
+    }
+    
+    # Try different payload formats
+    payloads = [
+      {"to": [to], "subject": subject, "text": body},
+      {"to": to, "subject": subject, "body": body},
+    ]
+    
+    # Try each URL with each payload format
+    last_error = None
+    for url_idx, url_to_try in enumerate(url_variations):
+      print(f"   Trying URL: {url_to_try}")
+      
+      url_failed = False
+      for payload_idx, payload in enumerate(payloads):
         try:
-          error_detail = r.json()
-          error_msg += f" - {error_detail}"
-        except:
-          error_msg += f" - {r.text[:200]}"
-        raise RuntimeError(error_msg)
-      print(f"📧 Email sent successfully to {to}")
-    except httpx.TimeoutException:
-      raise RuntimeError("AgentMail request timed out")
-    except httpx.RequestError as e:
-      raise RuntimeError(f"AgentMail request error: {e}")
+          r = await client.post(url_to_try, headers=headers, json=payload)
+          print(f"📡 Response: HTTP {r.status_code}")
+          
+          if r.status_code in [200, 201, 202]:
+            print(f"✅ Email sent successfully to {to}")
+            # Save working URL if different
+            if url_to_try != url:
+              cfg["agentmail_send_url"] = url_to_try
+              save_config(cfg)
+              print(f"💾 Updated agentmail_send_url to working endpoint")
+            return
+          
+          # Show error details
+          try:
+            error_detail = r.json()
+            print(f"   Error ({r.status_code}): {error_detail}")
+          except:
+            print(f"   Error ({r.status_code}): {r.text[:200] if hasattr(r, 'text') else 'No response text'}")
+          
+          # Handle different status codes
+          if r.status_code == 404:
+            # Endpoint not found - try next URL
+            last_error = f"Endpoint not found (404)"
+            url_failed = True
+            break  # Break inner loop, try next URL
+          elif r.status_code in [400, 401, 403]:
+            # Auth or validation error - try next payload format
+            last_error = f"HTTP {r.status_code}"
+            continue
+          else:
+            # Other error - don't retry
+            error_msg = f"AgentMail send failed: HTTP {r.status_code}"
+            raise RuntimeError(error_msg)
+          
+        except httpx.TimeoutException:
+          last_error = "Request timed out"
+          print(f"   ⚠️  Timeout on {url_to_try}")
+          if url_idx == len(url_variations) - 1 and payload_idx == len(payloads) - 1:
+            print("❌ AgentMail request timed out")
+            raise RuntimeError("AgentMail request timed out")
+          url_failed = True
+          break  # Try next URL
+        except httpx.RequestError as e:
+          last_error = f"Request error: {e}"
+          print(f"   ⚠️  Request error: {e}")
+          if url_idx == len(url_variations) - 1 and payload_idx == len(payloads) - 1:
+            print(f"❌ AgentMail request error: {e}")
+            raise RuntimeError(f"AgentMail request error: {e}")
+          url_failed = True
+          break  # Try next URL
+        except RuntimeError:
+          raise
+      
+      # If URL failed with 404, continue to next URL
+      if url_failed:
+        continue
+    
+    # All URLs and payloads failed
+    error_msg = f"AgentMail endpoint not found. Tried {len(url_variations)} URLs."
+    if last_error:
+      error_msg += f" Last error: {last_error}"
+    raise RuntimeError(error_msg)
 
 async def remember_hyperspell(cfg: dict, text: str, metadata: dict):
   key = cfg["hyperspell_api_key"]
@@ -207,7 +298,23 @@ async def single_check(cfg: dict):
   best = cheapest[0] if cheapest else None
   now = time.time()
 
-  if best and should_alert(best.price, threshold, cooldown, now):
+  print(f"📊 Found {len(items)} items, {len(deals)} deals under ${threshold:.2f}")
+  if best:
+    print(f"💰 Best deal: ${best.price:.2f} - {best.title[:50]}...")
+  else:
+    print("❌ No deals found under threshold")
+  
+  should_send = best and should_alert(best.price, threshold, cooldown, now)
+  if best:
+    st = load_state()
+    print(f"⏰ Alert check: price=${best.price:.2f}, threshold=${threshold:.2f}, should_alert={should_send}")
+    if not should_send:
+      recent_ts = st.get("last_alert_ts", 0)
+      last_price = st.get("last_alert_price", 10**9)
+      time_since = (now - recent_ts) / 60
+      print(f"   Reason: recent_alert={time_since:.1f}min ago (<{cooldown}min), last_price=${last_price:.2f}")
+
+  if should_send:
     subject = f"[DealBot] {keyword}: ${best.price:.2f}"
     body = format_email(keyword, threshold, items, deals)
     try:
@@ -257,5 +364,20 @@ async def run_forever():
       print("Check error:", e)
     await asyncio.wait_for(stop.wait(), timeout=int(cfg["check_interval"]))
 
+async def test_email():
+  """Test function to send a test email"""
+  cfg = load_config()
+  subject = "[DealBot Test] Email functionality test"
+  body = "This is a test email from DealBot. If you received this, email functionality is working!"
+  try:
+    await send_agentmail(cfg, subject, body)
+    print("✅ Test email sent successfully!")
+  except Exception as e:
+    print(f"❌ Test email failed: {e}")
+
 if __name__ == "__main__":
-  asyncio.run(run_forever())
+  import sys
+  if len(sys.argv) > 1 and sys.argv[1] == "test-email":
+    asyncio.run(test_email())
+  else:
+    asyncio.run(run_forever())
